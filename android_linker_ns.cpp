@@ -133,7 +133,7 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
         return;
 
     // ARM64 specific function walking to locate the internal dlopen handler
-    auto loader_dlopen{[]() {
+    auto loader_dlopen{[]() -> loader_dlopen_t {
         union BranchLinked {
             uint32_t raw;
 
@@ -149,18 +149,23 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
         static_assert(sizeof(BranchLinked) == 4, "BranchLinked is wrong size");
 
         // Some devices ship with --X mapping for exexecutables so work around that
-        mprotect(align_ptr(reinterpret_cast<void *>(&dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
+        void *dlopen_ptr = reinterpret_cast<void *>(&dlopen);
+        mprotect(align_ptr(dlopen_ptr), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
 
         // dlopen is just a wrapper for __loader_dlopen that passes the return address as the third arg hence we can just walk it to find __loader_dlopen
-        auto blInstr{reinterpret_cast<BranchLinked *>(&dlopen)};
-        while (!blInstr->Verify())
+        auto blInstr{reinterpret_cast<BranchLinked *>(dlopen_ptr)};
+        for (int i = 0; i < 128; i++) {
+            if (blInstr->Verify()) {
+                return reinterpret_cast<loader_dlopen_t>(reinterpret_cast<uintptr_t>(blInstr) + (static_cast<intptr_t>(blInstr->offset) << 2));
+            }
             blInstr++;
+        }
 
-        return reinterpret_cast<loader_dlopen_t>(blInstr + blInstr->offset);
+        return nullptr;
     }()};
 
-    // Protect the loader_dlopen function to remove the BTI attribute (since this is an internal function that isn't intended to be jumped indirectly to)
-    mprotect(align_ptr(reinterpret_cast<void *>(&loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
+    if (!loader_dlopen)
+        return;
 
     // Passing dlopen as a caller address tricks the linker into using the internal unrestricted namespace letting us access libraries that are normally forbidden in the classloader namespace imposed on apps
     auto ldHandle{loader_dlopen("ld-android.so", RTLD_LAZY, reinterpret_cast<void *>(&dlopen))};
