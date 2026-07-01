@@ -26,6 +26,11 @@ enum {
  */
 bool linkernsbypass_load_status();
 
+/**
+ * @brief Initializes the linker namespace bypass on demand.
+ */
+void linkernsbypass_init();
+
 // https://cs.android.com/android/platform/superproject/+/0a492a4685377d41fef2b12e9af4ebfa6feef9c2:art/libnativeloader/include/nativeloader/dlext_namespaces.h;l=86;bpv=1;bpt=1
 struct android_namespace_t *android_create_namespace(const char *name,
                                                      const char *ld_library_path,

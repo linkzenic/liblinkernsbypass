@@ -12,6 +12,7 @@
 #include <android/log.h>
 #include <android/api-level.h>
 #include <sys/mman.h>
+#include <pthread.h>
 #include "elf_soname_patcher.h"
 #include "android_linker_ns.h"
 
@@ -19,6 +20,9 @@ using loader_android_create_namespace_t = android_namespace_t *(*)(const char *,
 static loader_android_create_namespace_t loader_android_create_namespace;
 
 static bool lib_loaded;
+
+using loader_android_dlopen_ext_t = void *(*)(const char *, int, const android_dlextinfo *);
+static loader_android_dlopen_ext_t loader_android_dlopen_ext;
 
 
 /* Public API */
@@ -55,9 +59,17 @@ android_link_namespaces_all_libs_t android_link_namespaces_all_libs;
 android_link_namespaces_t android_link_namespaces;
 
 bool linkernsbypass_link_namespace_to_default_all_libs(android_namespace_t *to) {
+    if (!android_link_namespaces_all_libs) {
+        return false;
+    }
+
     // Creating a shared namespace with the default parent will give a copy of the default namespace that we can actually access
     // This is needed since there is no way to access a direct handle to the default namespace as it's not exported
     static auto defaultNs{android_create_namespace_escape("default_copy", nullptr, nullptr, ANDROID_NAMESPACE_TYPE_SHARED, nullptr, nullptr)};
+    if (!defaultNs) {
+        return false;
+    }
+
     return android_link_namespaces_all_libs(to, defaultNs);
 }
 
@@ -67,7 +79,7 @@ void *linkernsbypass_namespace_dlopen(const char *filename, int flags, android_n
         .library_namespace = ns
     };
 
-    return android_dlopen_ext(filename, flags, &extInfo);
+    return loader_android_dlopen_ext(filename, flags, &extInfo);
 }
 
 #ifndef __NR_memfd_create
@@ -118,7 +130,7 @@ void *linkernsbypass_namespace_dlopen_unique(const char *libPath, const char *li
     // Make a path that looks about right
     snprintf(PathBuf.data(), PathBuf.size(), "/proc/self/fd/%d", libTargetFd);
 
-    return android_dlopen_ext(PathBuf.data(), flags, &hookExtInfo);
+    return loader_android_dlopen_ext(PathBuf.data(), flags, &hookExtInfo);
 }
 
 static void *align_ptr(void *ptr) {
@@ -126,10 +138,10 @@ static void *align_ptr(void *ptr) {
 }
 
 /* Private */
-__attribute__((constructor)) static void resolve_linker_symbols() {
+static void resolve_linker_symbols() {
     using loader_dlopen_t = void *(*)(const char *, int, const void *);
 
-    if (android_get_device_api_level() < 28)
+    if (lib_loaded || android_get_device_api_level() < 28)
         return;
 
     // ARM64 specific function walking to locate the internal dlopen handler
@@ -148,13 +160,14 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
         };
         static_assert(sizeof(BranchLinked) == 4, "BranchLinked is wrong size");
 
-        // Some devices ship with --X mapping for exexecutables so work around that
         void *dlopen_ptr = reinterpret_cast<void *>(&dlopen);
-        mprotect(align_ptr(dlopen_ptr), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
+        // Some modern Android builds reject writable permissions on linker code
+        // pages. We only need to read the wrapper instructions.
+        (void)mprotect(align_ptr(dlopen_ptr), getpagesize(), PROT_READ | PROT_EXEC);
 
         // dlopen is just a wrapper for __loader_dlopen that passes the return address as the third arg hence we can just walk it to find __loader_dlopen
         auto blInstr{reinterpret_cast<BranchLinked *>(dlopen_ptr)};
-        for (int i = 0; i < 128; i++) {
+        for (int i = 0; i < 1024; i++) {
             if (blInstr->Verify()) {
                 return reinterpret_cast<loader_dlopen_t>(reinterpret_cast<uintptr_t>(blInstr) + (static_cast<intptr_t>(blInstr->offset) << 2));
             }
@@ -192,6 +205,15 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
     if (!android_get_exported_namespace)
         return;
 
+    loader_android_dlopen_ext = reinterpret_cast<loader_android_dlopen_ext_t>(dlsym(libdlAndroidHandle, "__loader_android_dlopen_ext"));
+    if (!loader_android_dlopen_ext)
+        return;
+
     // Lib is now safe to use
     lib_loaded = true;
+}
+
+void linkernsbypass_init() {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, resolve_linker_symbols);
 }
